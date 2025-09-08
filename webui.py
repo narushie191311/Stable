@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+import logging
 from omegaconf import OmegaConf
 import torch
 import math
@@ -9,6 +10,17 @@ import numpy as np
 from einops import rearrange, repeat
 import gradio as gr
 import random
+
+# ログ設定
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('debug.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
 
 sys.path.append("generative-models")
 from sgm.util import instantiate_from_config
@@ -31,21 +43,34 @@ def load_model(
     num_frames: int,
     num_steps: int,
 ):
-    config = OmegaConf.load(config)
-    config.model.params.conditioner_config.params.emb_models[
-        0
-    ].params.open_clip_embedding_config.params.init_device = device
-    config.model.params.sampler_config.params.num_steps = num_steps
-    config.model.params.sampler_config.params.guider_config.params.num_frames = (
-        num_frames
-    )
-    with torch.device(device):
-        model = (
-            instantiate_from_config(config.model)
-            .to(device)
-            .eval()
-            .requires_grad_(False)
+    logger.info(f"Loading model with config: {config}")
+    logger.info(f"Device: {device}, num_frames: {num_frames}, num_steps: {num_steps}")
+    
+    try:
+        config = OmegaConf.load(config)
+        logger.info("Config loaded successfully")
+        
+        config.model.params.conditioner_config.params.emb_models[
+            0
+        ].params.open_clip_embedding_config.params.init_device = device
+        config.model.params.sampler_config.params.num_steps = num_steps
+        config.model.params.sampler_config.params.guider_config.params.num_frames = (
+            num_frames
         )
+        logger.info("Config parameters updated")
+        
+        with torch.device(device):
+            logger.info("Instantiating model from config...")
+            model = (
+                instantiate_from_config(config.model)
+                .to(device)
+                .eval()
+                .requires_grad_(False)
+            )
+            logger.info("Model loaded successfully")
+    except Exception as e:
+        logger.error(f"Error loading model: {e}")
+        raise
 
     # filter = DeepFloydDataFiltering(verbose=False, device=device)
     filter = ""
@@ -286,10 +311,16 @@ def infer(
     seed: str,
     decoding_t: int,
 ) -> str:
+    logger.info(f"Starting inference with input: {input_path}")
+    logger.info(f"Parameters: resize_image={resize_image}, n_frames={n_frames}, n_steps={n_steps}, seed={seed}, decoding_t={decoding_t}")
+    
     if seed in {"random", "-1"}:
         seed = random.randint(0, 2**32)
     seed = int(seed)
-    output_paths = sample(
+    logger.info(f"Using seed: {seed}")
+    
+    try:
+        output_paths = sample(
         input_path=input_path,
         resize_image=resize_image,
         num_frames=n_frames,
@@ -302,18 +333,28 @@ def infer(
         device=device,
         output_folder=args.outputs,
     )
-    return output_paths[0]
+        logger.info(f"Inference completed. Output: {output_paths[0]}")
+        return output_paths[0]
+    except Exception as e:
+        logger.error(f"Error during inference: {e}")
+        raise
 
 
 if __name__ == "__main__":
+    logger.info("Starting SVD WebUI...")
+    
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_path", help="model_path(svd/svd_xt)")
     parser.add_argument("--outputs", help="directory to save segmentation image")
     parser.add_argument("--port", help="server port,default 7860", default=7860)
     args = parser.parse_args()
 
+    logger.info(f"Arguments: {args}")
+    
     # load model
+    logger.info(f"Model path: {args.model_path}")
     version = os.path.basename(args.model_path).split(".")[0]
+    logger.info(f"Model version: {version}")
 
     if version == "svd":
         num_frames = 14
@@ -339,6 +380,12 @@ if __name__ == "__main__":
         raise ValueError(f"model {version} does not exist.")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info(f"Using device: {device}")
+    if torch.cuda.is_available():
+        logger.info(f"CUDA device: {torch.cuda.get_device_name()}")
+        logger.info(f"CUDA memory: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.1f} GB")
+    
+    logger.info(f"Loading model with config: {model_config}")
     model = load_model(
         model_config,
         device,
@@ -353,6 +400,7 @@ if __name__ == "__main__":
     torch.cuda.empty_cache()
     model = model.requires_grad_(False)
 
+    logger.info("Creating Gradio interface...")
     with gr.Blocks() as demo:
         with gr.Column():
             image = gr.Image(label="input image", type="filepath")
@@ -383,6 +431,7 @@ if __name__ == "__main__":
         outputs = [video_out]
         btn.click(infer, inputs=inputs, outputs=outputs)
         gr.Examples(examples=examples, inputs=inputs, outputs=outputs, fn=infer)
+        logger.info(f"Launching Gradio interface on port {args.port}")
         demo.queue().launch(
             inbrowser=True, debug=True, show_error=True, server_port=int(args.port)
         )
